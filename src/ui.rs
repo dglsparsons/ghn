@@ -140,7 +140,7 @@ pub enum DisplayEntryKey {
     MyPullRequest(usize),
 }
 
-pub fn draw(f: &mut Frame, app: &AppState) {
+pub fn draw(f: &mut Frame, app: &mut AppState) {
     if matches!(app.screen, Screen::Discussion { .. }) {
         draw_discussion(f, app);
         return;
@@ -150,7 +150,8 @@ pub fn draw(f: &mut Frame, app: &AppState) {
     let status_height = status_lines.len().max(1) as u16;
     let chunks = layout_chunks(size, status_height);
 
-    draw_lists(f, chunks[0], app);
+    app.inbox_page = draw_lists(f, chunks[0], app);
+    app.visible_indices = app.inbox_page.indices().collect();
     draw_status(f, chunks[1], status_lines);
     draw_command(f, chunks[2], app);
 }
@@ -273,36 +274,48 @@ fn layout_chunks(size: Rect, status_height: u16) -> std::rc::Rc<[Rect]> {
         .split(size)
 }
 
-pub fn visible_entry_indices(size: Rect, app: &AppState) -> HashSet<usize> {
-    let status_height = build_status_lines(size.width, app.status.as_deref())
-        .len()
-        .max(1) as u16;
-    let list_area = layout_chunks(size, status_height)[0];
-    let sections = build_bucket_sections(
+#[derive(Clone, Copy, Default)]
+pub struct InboxPage {
+    first: usize,
+    last: usize,
+    previous: Option<usize>,
+    next: Option<usize>,
+}
+
+impl InboxPage {
+    pub fn indices(self) -> std::ops::RangeInclusive<usize> {
+        self.first.max(1)..=self.last
+    }
+
+    pub fn turn(&mut self, forward: bool) {
+        if let Some(first) = if forward { self.next } else { self.previous } {
+            self.first = first;
+        }
+    }
+}
+
+pub fn inbox_page(size: Rect, app: &AppState) -> InboxPage {
+    let status_height = build_status_lines(size.width, app.status.as_deref()).len() as u16;
+    let area = layout_chunks(size, status_height)[0];
+    layout_page(
+        area,
+        &inbox_sections(app),
+        &app.discussions,
+        app.inbox_page.first,
+    )
+    .0
+}
+
+fn inbox_sections(app: &AppState) -> Vec<BucketSection<'_>> {
+    build_bucket_sections(
         &app.notifications,
         &app.relative_times,
         &app.my_prs,
         &app.my_pr_relative_times,
-    );
-
-    sections
-        .iter()
-        .zip(split_bucket_area(list_area, &sections, &app.discussions))
-        .flat_map(|(section, area)| {
-            section
-                .entries
-                .iter()
-                .take(visible_entries_for_section(
-                    section,
-                    area.height,
-                    &app.discussions,
-                ))
-                .map(|entry| entry.index)
-        })
-        .collect()
+    )
 }
 
-fn draw_lists(f: &mut Frame, area: Rect, app: &AppState) {
+fn draw_lists(f: &mut Frame, area: Rect, app: &AppState) -> InboxPage {
     let total_count = app.notifications.len() + app.my_prs.len();
     let layout_max = collect_layout_max(
         &app.notifications,
@@ -310,29 +323,19 @@ fn draw_lists(f: &mut Frame, area: Rect, app: &AppState) {
         &app.my_prs,
         &app.my_pr_relative_times,
     );
-    let sections = build_bucket_sections(
-        &app.notifications,
-        &app.relative_times,
-        &app.my_prs,
-        &app.my_pr_relative_times,
-    );
-    let sections_area = split_bucket_area(area, &sections, &app.discussions);
-
-    for (section, area) in sections.iter().zip(sections_area) {
-        if area.height == 0 {
-            continue;
-        }
+    let sections = inbox_sections(app);
+    let (page, slices) = layout_page(area, &sections, &app.discussions, app.inbox_page.first);
+    for (section_index, slice) in slices {
         draw_bucket_section(
             f,
-            area,
-            section,
-            &app.pending,
-            &app.executing,
-            &app.discussions,
+            &sections[section_index],
+            slice,
+            app,
             total_count,
             &layout_max,
         );
     }
+    page
 }
 
 struct BucketSection<'a> {
@@ -341,30 +344,41 @@ struct BucketSection<'a> {
 }
 
 impl BucketSection<'_> {
-    fn required_height(&self, discussions: &HashMap<String, DiscussionInboxUpdate>) -> u16 {
-        if self.entries.is_empty() {
-            return 0;
+    fn fit(
+        &self,
+        start: usize,
+        area: Rect,
+        discussions: &HashMap<String, DiscussionInboxUpdate>,
+    ) -> SectionSlice {
+        let mut remaining = usize::from(area.height.saturating_sub(2));
+        let mut activity_limits = Vec::new();
+        for (idx, entry) in self.entries.iter().enumerate().skip(start) {
+            let row_height = entry.row_height();
+            if remaining < row_height {
+                // This section continues on the next page.
+                remaining = 0;
+                break;
+            }
+            // Preserve the PR header and title even when its activity cannot fit.
+            let activity = if entry.depth == 0 {
+                activity_line_count(&entry.item, discussions).min(remaining - row_height)
+            } else {
+                0
+            };
+            activity_limits.push(activity);
+            remaining = remaining
+                .saturating_sub(row_height + activity + usize::from(self.spacer_after(idx)));
         }
-
-        let content_height = self
-            .entries
-            .iter()
-            .enumerate()
-            .map(|(idx, entry)| {
-                entry.row_height()
-                    + if entry.depth == 0 {
-                        activity_line_count(&entry.item, discussions)
-                    } else {
-                        0
-                    }
-                    + usize::from(self.spacer_after(idx))
-            })
-            .sum::<usize>();
-        content_height.saturating_add(2).min(u16::MAX as usize) as u16
+        SectionSlice {
+            start,
+            area: Rect {
+                height: area.height - remaining as u16,
+                ..area
+            },
+            activity_limits,
+        }
     }
-}
 
-impl BucketSection<'_> {
     fn spacer_after(&self, index: usize) -> bool {
         self.entries
             .get(index + 1)
@@ -389,18 +403,25 @@ impl BucketEntry<'_> {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+struct SectionSlice {
+    start: usize,
+    area: Rect,
+    activity_limits: Vec<usize>,
+}
+
 fn draw_bucket_section(
     f: &mut Frame,
-    area: Rect,
     section: &BucketSection<'_>,
-    pending: &HashMap<usize, Vec<Action>>,
-    executing: &HashSet<String>,
-    discussions: &HashMap<String, DiscussionInboxUpdate>,
+    slice: SectionSlice,
+    app: &AppState,
     total_count: usize,
     layout_max: &LayoutMax,
 ) {
-    let activity_limits = visible_activity_limits(section, area.height, discussions);
+    let SectionSlice {
+        start,
+        area,
+        activity_limits,
+    } = slice;
     let visible_count = activity_limits.len();
     let title = Line::from(Span::styled(
         if matches!(
@@ -421,19 +442,18 @@ fn draw_bucket_section(
     let inner_area = block.inner(area);
     let widths = layout_widths(inner_area.width, total_count, layout_max);
 
-    let items: Vec<ListItem> = section
-        .entries
+    let items: Vec<ListItem> = section.entries[start..]
         .iter()
         .zip(activity_limits)
         .enumerate()
         .map(|(idx, (entry, activity_limit))| {
-            let add_spacer = idx + 1 < visible_count && section.spacer_after(idx);
+            let add_spacer = idx + 1 < visible_count && section.spacer_after(start + idx);
             if entry.depth > 0 {
                 return build_stack_item(
                     entry,
-                    pending,
-                    executing,
-                    discussions,
+                    &app.pending,
+                    &app.executing,
+                    &app.discussions,
                     &widths,
                     add_spacer,
                 );
@@ -442,9 +462,9 @@ fn draw_bucket_section(
                 entry.index,
                 &entry.item,
                 entry.relative_time,
-                pending,
-                executing,
-                activity_lines(&entry.item, discussions, activity_limit),
+                &app.pending,
+                &app.executing,
+                activity_lines(&entry.item, &app.discussions, activity_limit),
                 &widths,
                 add_spacer,
             )
@@ -455,76 +475,55 @@ fn draw_bucket_section(
     f.render_widget(list, area);
 }
 
-fn split_bucket_area(
+// Rebuild page boundaries up to the requested row so a resize or removal
+// always lands on a real page, with a matching previous page.
+fn layout_page(
     area: Rect,
     sections: &[BucketSection<'_>],
     discussions: &HashMap<String, DiscussionInboxUpdate>,
-) -> Vec<Rect> {
-    if sections.is_empty() {
-        return Vec::new();
-    }
-
-    let mut next_y = area.y;
-    let mut remaining_height = area.height;
-
-    sections
-        .iter()
-        .map(|section| {
-            let height = section.required_height(discussions).min(remaining_height);
-            let rect = Rect {
-                x: area.x,
-                y: next_y,
-                width: area.width,
-                height,
+    requested: usize,
+) -> (InboxPage, Vec<(usize, SectionSlice)>) {
+    let total: usize = sections.iter().map(|s| s.entries.len()).sum();
+    let mut first = 1usize;
+    let mut previous = None;
+    loop {
+        let mut space = area;
+        let mut slices = Vec::new();
+        let mut count = 0;
+        for (idx, section) in sections.iter().enumerate() {
+            let Some(entry) = section.entries.first() else {
+                continue;
             };
-            next_y = next_y.saturating_add(height);
-            remaining_height = remaining_height.saturating_sub(height);
-            rect
-        })
-        .collect()
-}
-
-#[cfg(test)]
-fn visible_entries_for_height(entry_count: usize, height: u16) -> usize {
-    let inner_height = height.saturating_sub(2) as usize;
-    if inner_height < 2 {
-        return 0;
-    }
-
-    ((inner_height + 1) / 3).min(entry_count)
-}
-
-fn visible_entries_for_section(
-    section: &BucketSection<'_>,
-    height: u16,
-    discussions: &HashMap<String, DiscussionInboxUpdate>,
-) -> usize {
-    visible_activity_limits(section, height, discussions).len()
-}
-
-fn visible_activity_limits(
-    section: &BucketSection<'_>,
-    height: u16,
-    discussions: &HashMap<String, DiscussionInboxUpdate>,
-) -> Vec<usize> {
-    let mut remaining = height.saturating_sub(2) as usize;
-    let mut limits = Vec::new();
-    for (idx, entry) in section.entries.iter().enumerate() {
-        let row_height = entry.row_height();
-        if remaining < row_height {
-            break;
+            let start = first.saturating_sub(entry.index);
+            if start >= section.entries.len() {
+                continue;
+            }
+            if space.height == 0 {
+                break;
+            }
+            let slice = section.fit(start, space, discussions);
+            count += slice.activity_limits.len();
+            space.y = space.y.saturating_add(slice.area.height);
+            space.height -= slice.area.height;
+            slices.push((idx, slice));
         }
-        // Preserve the PR header and title even when its activity cannot fit.
-        let activity_limit = if entry.depth == 0 {
-            activity_line_count(&entry.item, discussions).min(remaining - row_height)
+        let last = first + count - 1;
+        let next = (count > 0 && last < total).then_some(last + 1);
+        if let Some(next) = next.filter(|&next| next <= requested) {
+            previous = Some(first);
+            first = next;
         } else {
-            0
-        };
-        limits.push(activity_limit);
-        remaining = remaining
-            .saturating_sub(row_height + activity_limit + usize::from(section.spacer_after(idx)));
+            return (
+                InboxPage {
+                    first,
+                    last,
+                    previous,
+                    next,
+                },
+                slices,
+            );
+        }
     }
-    limits
 }
 
 fn activity_line_count(
@@ -1347,10 +1346,24 @@ fn draw_command(f: &mut Frame, area: Rect, app: &AppState) {
     let prompt = Paragraph::new("> ").style(Style::default().bg(Color::DarkGray));
     f.render_widget(prompt, chunks[0]);
     f.render_widget(&app.input, chunks[1]);
-    if app.command_draft.is_some() && area.height > 1 {
+    let page = app.inbox_page;
+    let mut hints = Vec::new();
+    if app.command_draft.is_some() {
+        hints.push("Targets locked · Esc clear".to_string());
+    }
+    if page.previous.is_some() || page.next.is_some() {
+        let total = app.my_prs.len() + app.notifications.len();
+        hints.push(format!("{}–{} of {total}", page.first, page.last));
+        if page.previous.is_some() {
+            hints.push("[ prev".into());
+        }
+        if page.next.is_some() {
+            hints.push("] next".into());
+        }
+    }
+    if !hints.is_empty() && area.height > 1 {
         f.render_widget(
-            Paragraph::new("Targets locked · Esc clear")
-                .style(Style::default().fg(Color::DarkGray)),
+            Paragraph::new(hints.join(" · ")).style(Style::default().fg(Color::Gray)),
             Rect::new(area.x, area.y + 1, area.width, 1),
         );
     }
@@ -1972,9 +1985,9 @@ mod tests {
         action_marker, activity_line, base_notification_style, build_bucket_sections,
         build_pending_map, build_status_lines, build_visible_pending_map, ci_indicator,
         collect_layout_max, kind_color, layout_widths, notification_bucket, pending_style,
-        render_repo_and_author, review_indicator, select_legend_lines, split_bucket_area,
-        status_prefixes, truncate_with_suffix, visible_entries_for_height, BucketItem, LayoutMax,
-        NotificationBucket, COMMANDS_FULL, READ_NOTIFICATION_COLOR, TARGETS_FULL,
+        render_repo_and_author, review_indicator, select_legend_lines, status_prefixes,
+        truncate_with_suffix, BucketItem, LayoutMax, NotificationBucket, COMMANDS_FULL,
+        READ_NOTIFICATION_COLOR, TARGETS_FULL,
     };
     use crate::discussion::{
         Actor, DiscussionActivity, DiscussionComment, PullRequestDiscussion, ReviewLocation,
@@ -2098,30 +2111,20 @@ mod tests {
         );
         let sections = build_bucket_sections(&[], &[], &prs, &[]);
         let section = &sections[0];
-        assert_eq!(section.required_height(&HashMap::new()), 6);
         assert_eq!(
-            super::visible_entries_for_section(section, 5, &HashMap::new()),
+            section
+                .fit(0, Rect::new(0, 0, 100, 5), &HashMap::new())
+                .activity_limits
+                .len(),
             2
         );
-        assert_eq!(
-            super::visible_entries_for_section(section, 6, &HashMap::new()),
-            3
-        );
+        let mut app = crate::AppState::new(false, Default::default());
+        app.my_prs = prs;
         let mut terminal =
             ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 6)).unwrap();
-        let max = super::collect_layout_max(&[], &[], &prs, &[]);
         terminal
             .draw(|frame| {
-                super::draw_bucket_section(
-                    frame,
-                    frame.area(),
-                    section,
-                    &HashMap::new(),
-                    &HashSet::new(),
-                    &HashMap::new(),
-                    3,
-                    &max,
-                )
+                super::draw_lists(frame, frame.area(), &app);
             })
             .unwrap();
         let buffer = terminal.backend().buffer();
@@ -2169,11 +2172,9 @@ mod tests {
         prs[7].subject.ci_status = Some(CiStatus::Failure);
         assert_eq!(before, super::display_order(&[], &prs));
         let sections = build_bucket_sections(&[], &[], &prs, &[]);
-        assert_eq!(sections[0].required_height(&HashMap::new()), 25);
-        assert_eq!(
-            super::visible_entries_for_section(&sections[0], 40, &HashMap::new()),
-            8
-        );
+        let slice = sections[0].fit(0, Rect::new(0, 0, 100, 40), &HashMap::new());
+        assert_eq!(slice.area.height, 25);
+        assert_eq!(slice.activity_limits.len(), 8);
         assert!(sections
             .iter()
             .skip(1)
@@ -2251,7 +2252,9 @@ mod tests {
             let mut terminal =
                 ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, 30)).unwrap();
             terminal
-                .draw(|frame| super::draw_lists(frame, frame.area(), &app))
+                .draw(|frame| {
+                    super::draw_lists(frame, frame.area(), &app);
+                })
                 .unwrap();
             let buffer = terminal.backend().buffer();
             let rows: Vec<String> = buffer
@@ -2323,7 +2326,9 @@ mod tests {
             let mut terminal =
                 ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, height)).unwrap();
             terminal
-                .draw(|frame| super::draw_lists(frame, frame.area(), &app))
+                .draw(|frame| {
+                    super::draw_lists(frame, frame.area(), &app);
+                })
                 .unwrap();
             let rendered: String = terminal
                 .backend()
@@ -2340,7 +2345,10 @@ mod tests {
                 .find(|section| section.bucket == NotificationBucket::NeedsReview)
                 .unwrap();
             assert_eq!(
-                super::visible_entries_for_section(section, height, &app.discussions),
+                section
+                    .fit(0, Rect::new(0, 0, 100, height), &app.discussions)
+                    .activity_limits
+                    .len(),
                 expected_count
             );
             if height == 5 {
@@ -2351,8 +2359,10 @@ mod tests {
             }
         }
         assert_eq!(
-            super::visible_entry_indices(Rect::new(0, 0, 100, 80), &app),
-            [1, 2, 3].into_iter().collect()
+            super::inbox_page(Rect::new(0, 0, 100, 80), &app)
+                .indices()
+                .collect::<Vec<_>>(),
+            vec![1, 2, 3]
         );
     }
 
@@ -2366,7 +2376,9 @@ mod tests {
             let mut terminal =
                 ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, height)).unwrap();
             terminal
-                .draw(|frame| super::draw_lists(frame, frame.area(), &app))
+                .draw(|frame| {
+                    super::draw_lists(frame, frame.area(), &app);
+                })
                 .unwrap();
             let header: String = terminal.backend().buffer().content[..100]
                 .iter()
@@ -2391,7 +2403,9 @@ mod tests {
             let mut terminal =
                 ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, 10)).unwrap();
             terminal
-                .draw(|frame| super::draw_lists(frame, frame.area(), &app))
+                .draw(|frame| {
+                    super::draw_lists(frame, frame.area(), &app);
+                })
                 .unwrap();
             let cells = &terminal.backend().buffer().content[width as usize..2 * width as usize];
             let header: String = cells.iter().map(|cell| cell.symbol()).collect();
@@ -2438,6 +2452,120 @@ mod tests {
             Some(Color::Red)
         );
         assert_eq!(super::status_color(SubjectStatus::Draft), Color::Gray);
+    }
+
+    #[test]
+    fn paging_walks_every_rendered_row_and_keeps_commands_locked() {
+        use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+
+        let mut app = crate::AppState::new(true, Default::default());
+        app.my_prs = stacked_prs();
+        app.notifications = (10..=14)
+            .map(|id| {
+                sample_bucket_notification(
+                    &id.to_string(),
+                    "mention",
+                    "Issue",
+                    vec![],
+                    None,
+                    None,
+                    None,
+                )
+            })
+            .collect();
+        let activity = DiscussionActivity::HeadUpdated {
+            previous: "old".into(),
+            current: "new".into(),
+        };
+        let mut discussion = discussion_update(review_thread(false, vec![]), activity.clone());
+        discussion.activity = vec![activity; 5];
+        app.discussions
+            .insert(discussion.pr_url.clone(), discussion);
+
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 13)).unwrap();
+        let mut render = |app: &mut crate::AppState| -> String {
+            terminal
+                .draw(|f| super::draw(f, app))
+                .unwrap()
+                .buffer
+                .content
+                .iter()
+                .map(|c| c.symbol())
+                .collect()
+        };
+        let client = reqwest::Client::new();
+        let (refresh, _) = tokio::sync::mpsc::channel(1);
+        let (events, _) = tokio::sync::mpsc::channel(1);
+        let press = |app: &mut crate::AppState, code| {
+            crate::handle_input(
+                Event::Key(KeyEvent::new(code, KeyModifiers::NONE)),
+                app,
+                &refresh,
+                &events,
+                &client,
+                "unused",
+            )
+            .unwrap();
+        };
+
+        let first = render(&mut app);
+        assert!(first.contains("1–1 of 8 · ] next"));
+        assert!(first.contains("My PR 1"));
+        press(&mut app, KeyCode::PageUp);
+        assert_eq!(render(&mut app), first);
+
+        press(&mut app, KeyCode::Char(']'));
+        let second = render(&mut app);
+        assert!(second.contains("2–4 of 8 · [ prev · ] next"));
+        assert!(second.contains("↳ #2") && second.contains("↳ #3"));
+        assert!(second.contains("Notification 10"));
+        assert!(!second.contains("Notification 11"));
+        for ch in "1-4Y".chars() {
+            press(&mut app, KeyCode::Char(ch));
+        }
+        let targets = HashMap::from([
+            (2, vec![Action::Yank]),
+            (3, vec![Action::Yank]),
+            (4, vec![Action::Yank]),
+        ]);
+        assert_eq!(app.pending, targets);
+        press(&mut app, KeyCode::PageDown);
+        assert!(render(&mut app).contains("5–6 of 8"));
+        assert_eq!(app.resolve_command_targets().unwrap(), targets);
+        press(&mut app, KeyCode::Esc);
+        press(&mut app, KeyCode::PageDown);
+        let last = render(&mut app);
+        assert!(last.contains("7–8 of 8 · [ prev") && !last.contains("] next"));
+        assert!(last.contains("Notification 14"));
+        press(&mut app, KeyCode::PageDown);
+        assert_eq!(render(&mut app), last);
+        press(&mut app, KeyCode::Char('['));
+        assert!(render(&mut app).contains("5–6 of 8"));
+        press(&mut app, KeyCode::PageUp);
+        assert_eq!(render(&mut app), second);
+    }
+
+    #[test]
+    fn resize_and_removal_clamp_to_a_page_that_still_exists() {
+        let mut app = crate::AppState::new(true, Default::default());
+        app.my_prs = (1..=9)
+            .map(|id| sample_bucket_my_pr(&id.to_string(), None, None, None))
+            .collect();
+        let small = Rect::new(0, 0, 100, 13);
+        app.inbox_page = super::inbox_page(small, &app);
+        while app.inbox_page.next.is_some() {
+            app.inbox_page.turn(true);
+            app.inbox_page = super::inbox_page(small, &app);
+        }
+        assert_eq!(app.inbox_page.indices(), 9..=9);
+        let large = super::inbox_page(Rect::new(0, 0, 100, 50), &app);
+        assert_eq!(large.indices(), 1..=9);
+        assert!(large.previous.is_none() && large.next.is_none());
+        app.my_prs.truncate(3);
+        assert_eq!(super::inbox_page(small, &app).indices(), 3..=3);
+        app.my_prs.clear();
+        assert!(super::inbox_page(small, &app).indices().is_empty());
     }
 
     #[test]
@@ -2541,9 +2669,15 @@ mod tests {
 
     #[test]
     fn visible_entry_count_excludes_buckets_without_room_for_a_row() {
-        assert_eq!(visible_entries_for_height(45, 2), 0);
-        assert_eq!(visible_entries_for_height(45, 4), 1);
-        assert_eq!(visible_entries_for_height(45, 7), 2);
+        let prs = (1..=3)
+            .map(|id| sample_bucket_my_pr(&id.to_string(), None, None, None))
+            .collect::<Vec<_>>();
+        let sections = build_bucket_sections(&[], &[], &prs, &[]);
+        for (height, expected) in [(2, 0), (4, 1), (7, 2)] {
+            let (page, _) =
+                super::layout_page(Rect::new(0, 0, 80, height), &sections, &HashMap::new(), 1);
+            assert_eq!(page.indices().count(), expected);
+        }
     }
 
     #[test]
@@ -3388,7 +3522,7 @@ mod tests {
 
         let sections =
             build_bucket_sections(&notifications, &notification_times, &my_prs, &my_pr_times);
-        let heights: Vec<u16> = split_bucket_area(
+        let heights: Vec<u16> = super::layout_page(
             Rect {
                 x: 0,
                 y: 0,
@@ -3397,12 +3531,14 @@ mod tests {
             },
             &sections,
             &HashMap::new(),
+            1,
         )
+        .1
         .into_iter()
-        .map(|rect| rect.height)
+        .map(|(_, slice)| slice.area.height)
         .collect();
 
-        assert_eq!(heights, vec![4, 0, 4, 4, 4, 4, 0]);
+        assert_eq!(heights, vec![4, 4, 4, 4, 4]);
     }
 
     #[test]
@@ -3473,7 +3609,7 @@ mod tests {
 
         let sections =
             build_bucket_sections(&notifications, &notification_times, &my_prs, &my_pr_times);
-        let heights: Vec<u16> = split_bucket_area(
+        let heights: Vec<u16> = super::layout_page(
             Rect {
                 x: 0,
                 y: 0,
@@ -3482,12 +3618,14 @@ mod tests {
             },
             &sections,
             &HashMap::new(),
+            1,
         )
+        .1
         .into_iter()
-        .map(|rect| rect.height)
+        .map(|(_, slice)| slice.area.height)
         .collect();
 
-        assert_eq!(heights, vec![4, 0, 4, 4, 4, 4, 7]);
+        assert_eq!(heights, vec![4, 4, 4, 4, 4, 7]);
         assert_eq!(heights.iter().sum::<u16>(), 27);
     }
 

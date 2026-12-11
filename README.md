@@ -60,11 +60,11 @@ Commands: o open  y pretty yank  Y yank  r read  d done  q unsub/ignore  p Codex
 > 1-3r
 ```
 
-Your open pull requests appear in a **My PRs** section at the top, ordered by repository and then descending PR number. PRs use the same full rows as the other sections, with metadata, a separate title line, and discussion activity. GitHub PR numbers appear beside the repository, separately from the action numbers. The section takes priority for available terminal space and shows as many PRs as fit, reporting how many are actually shown; matching notifications are omitted from the buckets below. Item numbers follow the full display order, so numbers can skip over PRs that do not fit on screen.
+Your open pull requests appear in a **My PRs** section at the top, ordered by repository and then descending PR number. PRs use the same full rows as the other sections, with metadata, a separate title line, and discussion activity. GitHub PR numbers appear beside the repository, separately from the action numbers. The section takes priority for available terminal space and shows as many PRs as fit, reporting how many are actually shown; matching notifications are omitted from the buckets below. Press `]` or `PageDown` to see the next screenful, and `[` or `PageUp` to go back. The footer shows the visible range, such as `9–16 of 53`. Items keep their numbers across pages: if the next page starts at 9, `9o` opens its first item.
 
 Press `/` with an empty command prompt to find any of your loaded open PRs, including drafts and those that do not fit on screen. Search matches words in the title, repository, and PR number (with or without `#`). Use `Up`/`Down` to select a result, `Enter` to pretty yank, `Ctrl+Y` to copy its URL, `Ctrl+O` to open it, and `Esc` to return. An empty search shows all your PRs. Copying keeps search open and shows “Copied” once it succeeds; the query and selected PR are preserved. Existing numbered commands such as `2y` still work on inbox rows.
 
-Command targets lock when you begin typing. Numbers, ranges, and status groups refer to the list as it was then; refreshes can move rows, but the pending highlight and action follow the original item. Resizing cannot redirect a locked command. If a target disappears, the entire batch is cancelled with a message. Press `Esc` or erase the command to start selecting from the current list. While a command is running, another batch waits for you to submit it after completion.
+Command targets lock to the visible page when you begin typing. Paging preserves an unfinished command and its targets. Numbers, ranges, and status groups refer to the list as it was then; refreshes can move rows, but the pending highlight and action follow the original item. Resizing cannot redirect a locked command. If a target disappears, the entire batch is cancelled with a message. Press `Esc` or erase the command to start selecting from the current list. While a command is running, another batch waits for you to submit it after completion.
 Archived repositories are omitted, and any PR URLs listed in `~/.config/ghn/ignores.txt` are hidden.
 Use `q` on a My PR to add it to the ignore list.
 
@@ -122,6 +122,7 @@ This also applies to range endpoints (e.g., with 10 items `1-23r` -> `1-2` and `
 | `Enter` | Execute all queued commands |
 | `U` | Undo last executed batch (press `U` then `Enter`) |
 | `Esc` | Clear command buffer |
+| `[` / `]` or `PageUp` / `PageDown` | Previous / next inbox page |
 | `Up` / `Down` | Browse this session's prompt history; Down past the newest restores unfinished input |
 | `Backspace` | Delete last character |
 | `Ctrl+A` | Move cursor to start of input |

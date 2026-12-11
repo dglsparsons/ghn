@@ -180,7 +180,7 @@ pub struct AppState {
     pub ignored_prs: HashSet<String>,
     discussions: HashMap<String, DiscussionInboxUpdate>,
     screen: Screen,
-    visible_count: usize,
+    inbox_page: ui::InboxPage,
     visible_indices: HashSet<usize>,
     my_pr_search: Option<my_pr_search::Search>,
     notification_overrides: HashMap<String, NotificationOverride>,
@@ -213,7 +213,7 @@ impl AppState {
             ignored_prs,
             discussions: HashMap::new(),
             screen: Screen::Inbox,
-            visible_count: 0,
+            inbox_page: ui::InboxPage::default(),
             visible_indices: HashSet::new(),
             my_pr_search: None,
             notification_overrides: HashMap::new(),
@@ -373,15 +373,12 @@ impl AppState {
     #[cfg(test)]
     fn set_visible_count(&mut self, visible_count: usize) {
         self.visible_indices = (1..=visible_count).collect();
-        if self.visible_count != visible_count {
-            self.visible_count = visible_count;
-            self.update_pending();
-        }
+        self.update_pending();
     }
 
-    #[cfg(test)]
-    fn restrict_visible_count(&mut self, visible_count: usize) {
-        self.set_visible_count(self.visible_count.min(visible_count));
+    fn restrict_to_page(&mut self, page: ui::InboxPage) {
+        self.visible_indices
+            .retain(|index| page.indices().contains(index));
     }
 
     fn clear_commands(&mut self) {
@@ -482,16 +479,17 @@ async fn run_app(
     tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
     loop {
-        refresh_visible_count(terminal, &mut app)?;
-        terminal
+        app.update_pending();
+        let rendered_area = terminal
             .draw(|f| {
                 if app.my_pr_search.is_some() {
                     my_pr_search::draw(f, &app);
                 } else {
-                    ui::draw(f, &app);
+                    ui::draw(f, &mut app);
                 }
             })
-            .context("render failed")?;
+            .context("render failed")?
+            .area;
 
         tokio::select! {
             maybe_event = events
@@ -499,7 +497,12 @@ async fn run_app(
                 .expect("event stream should always be initialized")
                 .next() => {
                 if let Some(Ok(event)) = maybe_event {
-                    restrict_visible_count_to_terminal(terminal, &mut app)?;
+                    let size = terminal.size().context("failed to read terminal size")?;
+                    let area = Rect::from((Position::ORIGIN, size));
+                    if area != rendered_area {
+                        // A resize must not expose new command targets before the next draw.
+                        app.restrict_to_page(ui::inbox_page(area, &app));
+                    }
                     let active_token = current_token(&token);
                     match handle_input(
                         event,
@@ -532,7 +535,7 @@ async fn run_app(
                                     );
                                 }
                             }
-                            force_redraw(terminal, &app)?;
+                            force_redraw(terminal, &mut app)?;
                             events = Some(EventStream::new());
                         }
                     }
@@ -590,7 +593,7 @@ async fn run_app(
                             };
                             app.status_sticky = false;
                         }
-                        force_redraw(terminal, &app)?;
+                        force_redraw(terminal, &mut app)?;
                     }
                     AppEvent::Data { .. }
                     | AppEvent::Discussions { .. }
@@ -604,38 +607,6 @@ async fn run_app(
     }
 
     Ok(())
-}
-
-fn refresh_visible_count(
-    terminal: &Terminal<CrosstermBackend<Stdout>>,
-    app: &mut AppState,
-) -> Result<()> {
-    app.visible_indices = terminal_visible_indices(terminal, app)?;
-    app.visible_count = app.visible_indices.len();
-    app.update_pending();
-    Ok(())
-}
-
-fn restrict_visible_count_to_terminal(
-    terminal: &Terminal<CrosstermBackend<Stdout>>,
-    app: &mut AppState,
-) -> Result<()> {
-    let indices = terminal_visible_indices(terminal, app)?;
-    app.visible_indices.retain(|index| indices.contains(index));
-    app.visible_count = app.visible_indices.len();
-    app.update_pending();
-    Ok(())
-}
-
-fn terminal_visible_indices(
-    terminal: &Terminal<CrosstermBackend<Stdout>>,
-    app: &AppState,
-) -> Result<HashSet<usize>> {
-    let size = terminal.size().context("failed to read terminal size")?;
-    Ok(ui::visible_entry_indices(
-        Rect::new(0, 0, size.width, size.height),
-        app,
-    ))
 }
 
 fn spawn_poller(
@@ -965,6 +936,8 @@ fn handle_input(
             KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 return Ok(InputOutcome::Quit);
             }
+            KeyCode::PageDown | KeyCode::Char(']') => app.inbox_page.turn(true),
+            KeyCode::PageUp | KeyCode::Char('[') => app.inbox_page.turn(false),
             KeyCode::Up => app.navigate_history(true),
             KeyCode::Down => app.navigate_history(false),
             KeyCode::Char('R') => {
@@ -2318,7 +2291,10 @@ fn reset_terminal_buffers(terminal: &mut Terminal<CrosstermBackend<Stdout>>) {
     let _ = terminal.clear();
 }
 
-fn force_redraw(terminal: &mut Terminal<CrosstermBackend<Stdout>>, app: &AppState) -> Result<()> {
+fn force_redraw(
+    terminal: &mut Terminal<CrosstermBackend<Stdout>>,
+    app: &mut AppState,
+) -> Result<()> {
     // External programs can invalidate the terminal contents without updating our buffers.
     reset_terminal_buffers(terminal);
     terminal
@@ -2704,11 +2680,14 @@ mod tests {
         app.notifications = vec![sample_notification(true), sample_notification(true)];
         app.set_visible_count(1);
 
-        app.restrict_visible_count(2);
+        app.restrict_to_page(crate::ui::inbox_page(
+            ratatui::layout::Rect::new(0, 0, 100, 40),
+            &app,
+        ));
         handle_text_input(&mut app, key_event(KeyCode::Char('2'), KeyModifiers::NONE));
         handle_text_input(&mut app, key_event(KeyCode::Char('d'), KeyModifiers::NONE));
 
-        assert_eq!(app.visible_count, 1);
+        assert_eq!(app.visible_indices.len(), 1);
         assert!(app.pending.is_empty());
     }
 
