@@ -1,5 +1,9 @@
 # Agent Notes
 
+## Git workflow
+
+Work directly on `main`. Commit changes on `main` and push them to `origin/main` with a normal push. Do not create task branches or open pull requests for this repository.
+
 ## Build
 
 ```bash
